@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace Hypervel\Tests\Prompts;
 
+use ErrorException;
 use Hyperf\Collection\Collection;
 use Hypervel\Prompts\Prompt;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use Throwable;
 
+use function Hypervel\Coroutine\run;
 use function Hypervel\Prompts\progress;
 
 /**
@@ -197,5 +202,75 @@ class ProgressTest extends TestCase
             Prompt::assertOutputContains(strtoupper($state));
             Prompt::assertOutputContains(strtolower($state));
         }
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('swoole')]
+    public function testCompletesInsideCoroutine(): void
+    {
+        Prompt::fake();
+
+        $result = $this->runInCoroutine(fn () => progress(
+            label: 'Doubling',
+            steps: [1, 2, 3],
+            callback: fn ($item) => $item * 2,
+        ));
+
+        $this->assertSame([2, 4, 6], $result);
+        $this->assertSame(SIG_DFL, pcntl_signal_get_handler(SIGINT));
+    }
+
+    #[RequiresPhpExtension('pcntl')]
+    #[RequiresPhpExtension('swoole')]
+    public function testRethrowsCallbackExceptionInsideCoroutine(): void
+    {
+        Prompt::fake();
+
+        $exception = new RuntimeException('Callback failed.');
+
+        try {
+            $this->runInCoroutine(fn () => progress(
+                label: 'Failing',
+                steps: 1,
+                callback: fn () => throw $exception,
+            ));
+
+            $this->fail('The callback exception was not rethrown.');
+        } catch (RuntimeException $caught) {
+            $this->assertSame($exception, $caught);
+        }
+
+        $this->assertSame(SIG_DFL, pcntl_signal_get_handler(SIGINT));
+    }
+
+    /**
+     * Run the callback in a coroutine, with warnings turned into exceptions as in an application.
+     */
+    private function runInCoroutine(callable $callback): mixed
+    {
+        $result = null;
+        $exception = null;
+
+        set_error_handler(function (int $level, string $message, string $file, int $line) {
+            throw new ErrorException($message, 0, $level, $file, $line);
+        });
+
+        try {
+            run(function () use ($callback, &$result, &$exception) {
+                try {
+                    $result = $callback();
+                } catch (Throwable $e) {
+                    $exception = $e;
+                }
+            });
+        } finally {
+            restore_error_handler();
+        }
+
+        if ($exception) {
+            throw $exception;
+        }
+
+        return $result;
     }
 }
